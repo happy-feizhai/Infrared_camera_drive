@@ -1,0 +1,11 @@
+# Python virtual environment and bytecode
+/.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local PyCharm settings
+/.idea/
+
+# Basler offline product documentation
+/basler-product-documentation-v99-en/
