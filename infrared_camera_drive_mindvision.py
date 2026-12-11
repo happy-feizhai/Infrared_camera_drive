@@ -29,7 +29,7 @@ else:
 os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plugin_path
 
 
-class CameraViewer(QWidget):
+class CameraDriver(QWidget):
     """MindVision version of the original Basler viewer.
 
     保持原有界面与函数名基本一致，仅将底层相机实现替换为 MindVision SDK。
