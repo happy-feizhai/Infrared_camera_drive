@@ -307,7 +307,8 @@ class CameraDriver(QWidget):
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    viewer = CameraViewer()
-    viewer.show()
-    sys.exit(app.exec())
+    pass
+    # app = QApplication(sys.argv)
+    # viewer = CameraViewer()
+    # viewer.show()
+    # sys.exit(app.exec())

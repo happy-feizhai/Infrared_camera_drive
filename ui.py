@@ -4,8 +4,8 @@ import importlib
 import sys
 
 from PySide6.QtWidgets import *
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QImage, QPixmap, QIntValidator
+from PySide6.QtCore import QLocale, QTimer, Qt
+from PySide6.QtGui import QDoubleValidator, QImage, QPixmap, QIntValidator
 
 DRIVER_MODULES = {
     "MindVision": "infrared_camera_drive_mindvision",
@@ -48,6 +48,7 @@ class CameraWindow(QWidget):
     def __init__(self, camera_type):
         super().__init__()
         self.setWindowTitle(camera_type + "Camera Viewer")
+        self.camera_type = camera_type
 
         self.exposure_mode_label = QLabel("Exposure Mode:", self)
         self.exposure_mode_edit = QComboBox(self)
@@ -78,7 +79,34 @@ class CameraWindow(QWidget):
         self.image_label.setAlignment(Qt.AlignCenter)
 
         layout = QVBoxLayout(self)
+        # if camera_type == "Basler":
+        self.acquisition_mode_label = QLabel("Acquisition Mode:", self)
+        self.acquisition_mode_edit = QComboBox(self)
+        self.acquisition_mode_edit.addItems(["Continuous", "SingleFrame"])
+
+        self.acquisition_frame_rate_label = QLabel("Acquisition Frame Rate (fps):", self)
+        self.acquisition_frame_rate_edit = QLineEdit(self)
+        self.acquisition_frame_rate_edit.setValidator(QDoubleValidator())
+
+        # rate_validator = QDoubleValidator(self.acquisition_frame_rate_edit)
+        # rate_validator.setNotation(QDoubleValidator.StandardNotation)
+        # rate_validator.setLocale(QLocale.c())
+
+        self.pixel_format_label = QLabel("Pixel Format:", self)
+        self.pixel_format_edit = QComboBox(self)
+        self.pixel_format_edit.addItems(["Mono8", "Mono12", "Mono12p"])
+
+            # for widget in (
+            #     self.acquisition_mode_label, self.acquisition_mode_edit,
+            #     self.acquisition_frame_rate_label, self.acquisition_frame_rate_edit,
+            #     self.pixel_format_label, self.pixel_format_edit,
+            # ):
+            #     layout.addWidget(widget)
+
         for widget in (
+            self.acquisition_mode_label, self.acquisition_mode_edit,
+            self.acquisition_frame_rate_label, self.acquisition_frame_rate_edit,
+            self.pixel_format_label, self.pixel_format_edit,
             self.exposure_mode_label, self.exposure_mode_edit,
             self.exposure_time_label, self.exposure_time_edit,
             self.auto_exposure_label, self.auto_exposure_edit,
@@ -106,7 +134,9 @@ class MainWindow(CameraWindow):
         self.timer.start(30)
 
     def update_frame(self):
-        self.driver.update_frame()
+        frame = self.driver.update_frame()
+        if self.camera_type == "Basler" and frame is None:
+            return
         qimg = self.driver.get_qimg()
         pixmap = QPixmap.fromImage(qimg)
         self.image_label.setPixmap(pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio))

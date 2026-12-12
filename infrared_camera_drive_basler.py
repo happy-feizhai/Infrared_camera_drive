@@ -10,6 +10,8 @@ import cv2
 import os
 import sys
 
+from ui import CameraWindow
+
 # 确定平台插件的路径
 if hasattr(sys, '_MEIPASS'):
     # 如果是 PyInstaller 打包后的应用，这部分通常不需要改变
@@ -22,7 +24,7 @@ else:
 # 设置环境变量
 os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = plugin_path
 
-MODEL = "acA2040-90umNIR"
+MODEL_NAME = "acA2040-90umNIR"
 
 # class CameraViewer(QWidget):
 class CameraDriver(object):
@@ -54,7 +56,7 @@ class CameraDriver(object):
     GainMin = 0
     GainMax = 23
 
-    def __init__(self, ui = None):
+    def __init__(self, ui: CameraWindow = None):
         if isinstance(ui, QWidget):
             self.ui = ui
 
@@ -96,7 +98,10 @@ class CameraDriver(object):
         # self.image_label = QLabel(self)
         # self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         # self.image_label.setAlignment(Qt.AlignCenter)
-        #
+
+        self.ui.acquisition_frame_rate_edit.setPlaceholderText("Leave blank or enter 0 for no limit")
+        self.ui.acquisition_frame_rate_edit.validator().setRange(1, 200)
+
         # self.layout = QVBoxLayout()
         # self.layout.addWidget(self.exposure_mode_label)
         # self.layout.addWidget(self.exposure_mode_edit)
@@ -117,20 +122,20 @@ class CameraDriver(object):
         self.camera = None
         # self.timer = QTimer(self)
 
-    def get_devices(self):
+    def get_devices(self) -> tuple[pylon.DeviceInfo, ...]:
         return pylon.TlFactory.GetInstance().EnumerateDevices()
 
-    def get_models(self):
+    def get_model_names(self) -> list[str]:
         devices = self.get_devices()
         return [device.GetModelName() for device in devices]
 
     def is_connected(self):
-        return MODEL in self.get_models()
+        return MODEL_NAME in self.get_model_names()
 
     def add_camera(self, model_name: str):
         tlf = pylon.TlFactory.GetInstance()
         devices = self.get_devices()
-        models = self.get_models()
+        models = self.get_model_names()
         device = devices[models.index(model_name)]
         camera = pylon.InstantCamera(tlf.CreateDevice(device))
         return camera
@@ -149,7 +154,7 @@ class CameraDriver(object):
             # return True
 
     def set_pixel_format(self, format: str):
-        if self.camera is not None and format in self.PixelFormat_Mono8:
+        if self.camera is not None and format in self.camera.PixelFormat.Symbolics:
             self.camera.PixelFormat.SetValue(format)
             # return True
 
@@ -167,7 +172,7 @@ class CameraDriver(object):
         if self.camera is not None and self.ExposureTimeMin <= us <= self.ExposureTimeMax:
             self.camera.ExposureTime.SetValue(int(us))
 
-    def get_exposure_time(self):
+    def get_exposure_time(self) -> float | None:
         if self.camera is not None:
             return self.camera.ExposureTime.GetValue()
 
@@ -180,7 +185,7 @@ class CameraDriver(object):
         if self.camera is not None and self.GainMin <= gain <= self.GainMax:
             self.camera.Gain.SetValue(gain)
 
-    def get_gain(self):
+    def get_gain(self) -> float | None:
         if self.camera is not None:
             return self.camera.Gain.GetValue()
 
@@ -201,7 +206,7 @@ class CameraDriver(object):
             self.camera.Close()
 
         if self.is_connected():
-            self.camera = self.add_camera(MODEL)
+            self.camera = self.add_camera(MODEL_NAME)
 
         self.camera.Open()
         self.camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
@@ -216,34 +221,56 @@ class CameraDriver(object):
             self.camera.Close()
 
     def set_camera_parameters(self):
-        if self.camera is None:
+        if self.camera is None or not self.camera.IsOpen():
             return
 
-        self.camera.ExposureAuto.SetValue(self.ui.auto_exposure_edit.currentText())
-        if self.camera.ExposureAuto.GetValue() == "Off":
-            self.camera.ExposureMode.SetValue(self.ui.exposure_mode_edit.currentText())
-            if self.camera.ExposureMode.GetValue() == "Timed":
-                self.camera.ExposureTime.SetValue(int(self.ui.exposure_time_edit.text()))
-        self.camera.GainAuto.SetValue(self.ui.auto_gain_edit.currentText())
-        if self.camera.GainAuto.GetValue() == "Off":
-            self.camera.Gain.SetValue(float(self.ui.gain_edit.text()))
+        ui = self.ui
+        mode = ui.acquisition_mode_edit.currentText()
+        exposure_auto = ui.auto_exposure_edit.currentText()
+        exposure_mode = ui.exposure_mode_edit.currentText()
+        gain_auto = ui.auto_gain_edit.currentText()
 
+        # Acquisition mode and pixel format are locked while grabbing.
+        self.stop()
+        try:
+            self.set_acquisition_mode(mode)
+            self.set_pixel_format(ui.pixel_format_edit.currentText())
+            if mode == self.AcquisitionMode_Continuous and ui.acquisition_frame_rate_edit.hasAcceptableInput():
+                self.set_acquisition_frame_rate(float(ui.acquisition_frame_rate_edit.text()))
+
+            self.set_exposure_auto(exposure_auto)
+            if exposure_auto == self.ExposureAuto_Off:
+                self.set_exposure_mode(exposure_mode)
+                if exposure_mode == self.ExposureMode_Timed and ui.exposure_time_edit.hasAcceptableInput():
+                    self.set_exposure_time(float(ui.exposure_time_edit.text()))
+
+            self.set_gain_auto(gain_auto)
+            if gain_auto == self.GainAuto_Off and ui.gain_edit.hasAcceptableInput():
+                self.set_gain(float(ui.gain_edit.text()))
+        finally:
+            self.start()
 
     def update_frame(self):
-        grabResult = self.camera.RetrieveResult(5000, pylon.TimeoutHandling_ThrowException)
-        if grabResult is not None and grabResult.GrabSucceeded():
-            self.raw_img = grabResult.Array
-            # img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            # h, w, ch = img.shape
-            # bytesPerLine = ch * w
-            # qImg = QImage(img.data, w, h, bytesPerLine, QImage.Format_RGB888)
-            # pixmap = QPixmap.fromImage(qImg)
-            # self.image_label.setPixmap(pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio))
-            grabResult.Release()
-            return self.raw_img
+        if self.camera is None or not self.camera.IsGrabbing():
+            return
+        # Poll without blocking the UI at low frame rates or while waiting for a trigger.
+        result = self.camera.RetrieveResult(0, pylon.TimeoutHandling_Return)
+        if not result:
+            return
+        try:
+            if result.GrabSucceeded():
+                self.raw_img = result.Array
+                return self.raw_img
+        finally:
+            result.Release()
 
-    def get_qimg(self):
-        return QImage(self.raw_img.data, 2048, 2048, QImage.Format.Format_Grayscale8)
+    def get_qimg(self) -> QImage:
+        image = self.raw_img
+        if image.dtype.itemsize == 2:
+            # pypylon unpacks both Mono12 and Mono12p into 16-bit arrays.
+            image = cv2.convertScaleAbs(image, alpha=255 / 4095)
+        height, width = image.shape
+        return QImage(image.data, width, height, image.strides[0], QImage.Format.Format_Grayscale8)
 
 
 if __name__ == "__main__":
