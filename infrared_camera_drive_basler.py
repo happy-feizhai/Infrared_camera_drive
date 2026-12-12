@@ -3,6 +3,7 @@ from PySide6 import QtCore
 from PySide6.QtWidgets import *
 from PySide6.QtGui import QImage, QPixmap, QIntValidator
 from PySide6.QtCore import QTimer, Qt
+from pyparsing.tools.cvt_pyparsing_pep8_names import camel_to_snake
 from pypylon import pylon
 import cv2
 
@@ -21,8 +22,38 @@ else:
 # 设置环境变量
 os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = plugin_path
 
+MODEL = "acA2040-90umNIR"
+
 # class CameraViewer(QWidget):
 class CameraDriver(object):
+
+    ExposureMode_Timed = "Timed"
+    ExposureMode_TriggerWidth = "TriggerWidth"
+
+    ExposureAuto_Off = "Off"
+    ExposureAuto_Once = "Once"
+    ExposureAuto_Continuous = "Continuous"
+
+    GainAuto_Off = "Off"
+    GainAuto_Once = "Once"
+    GainAuto_Continuous = "Continuous"
+
+    PixelFormat_Mono8 = "Mono8"
+    PixelFormat_Mono12 = "Mono12"
+    PixelFormat_Mono12Packed = "Mono12p"
+
+    TriggerSelector_FrameBurstStart = "FrameBurstStart"
+    TriggerSelector_FrameStart = "FrameStart"
+
+    AcquisitionMode_SingleFrame = "SingleFrame"
+    AcquisitionMode_Continuous = "Continuous"
+
+    ExposureTimeMin = 28
+    ExposureTimeMax = 10000000
+
+    GainMin = 0
+    GainMax = 23
+
     def __init__(self, ui = None):
         if isinstance(ui, QWidget):
             self.ui = ui
@@ -86,14 +117,93 @@ class CameraDriver(object):
         self.camera = None
         # self.timer = QTimer(self)
 
+    def get_devices(self):
+        return pylon.TlFactory.GetInstance().EnumerateDevices()
+
+    def get_models(self):
+        devices = self.get_devices()
+        return [device.GetModelName() for device in devices]
+
+    def is_connected(self):
+        return MODEL in self.get_models()
+
+    def add_camera(self, model_name: str):
+        tlf = pylon.TlFactory.GetInstance()
+        devices = self.get_devices()
+        models = self.get_models()
+        device = devices[models.index(model_name)]
+        camera = pylon.InstantCamera(tlf.CreateDevice(device))
+        return camera
+
+    def set_acquisition_mode(self, mode: str):
+        if self.camera is not None and mode in self.camera.AcquisitionMode.Symbolics:
+            self.camera.AcquisitionMode.SetValue(mode)
+
+    def set_acquisition_frame_rate(self, framerate: float):
+        if self.camera is not None:
+            if framerate:
+                self.camera.AcquisitionFrameRateEnable.Value = True
+                self.camera.AcquisitionFrameRate.Value = framerate
+            else:
+                self.camera.AcquisitionFrameRateEnable.Value = False
+            # return True
+
+    def set_pixel_format(self, format: str):
+        if self.camera is not None and format in self.PixelFormat_Mono8:
+            self.camera.PixelFormat.SetValue(format)
+            # return True
+
+    def set_exposure_auto(self, auto: str):
+        if self.camera is not None and auto in self.camera.ExposureAuto.Symbolics:
+            self.camera.ExposureAuto.SetValue(auto)
+            # return True
+
+    def set_exposure_mode(self, mode: str):
+        if self.camera is not None and mode in self.camera.ExposureMode.Symbolics:
+            self.camera.ExposureMode.SetValue(mode)
+            # return True
+
+    def set_exposure_time(self, us: float):
+        if self.camera is not None and self.ExposureTimeMin <= us <= self.ExposureTimeMax:
+            self.camera.ExposureTime.SetValue(int(us))
+
+    def get_exposure_time(self):
+        if self.camera is not None:
+            return self.camera.ExposureTime.GetValue()
+
+    def set_gain_auto(self, auto: str):
+        if self.camera is not None and auto in self.camera.GainAuto.Symbolics:
+            self.camera.GainAuto.SetValue(auto)
+            # return True
+
+    def set_gain(self, gain: str):
+        if self.camera is not None and self.GainMin <= gain <= self.GainMax:
+            self.camera.Gain.SetValue(gain)
+
+    def get_gain(self):
+        if self.camera is not None:
+            return self.camera.Gain.GetValue()
+
+    def set_trigger_selector(self, trigger: str):
+        if self.camera is not None and trigger in self.camera.TriggerSelector.Symbolics:
+            self.camera.TriggerSelector.SetValue(trigger)
+            # return True
+
+    def start(self):
+        self.camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
+
+    def stop(self):
+        self.camera.StopGrabbing()
+
     def start_camera(self):
         if self.camera is not None:
             self.camera.StopGrabbing()
             self.camera.Close()
 
-        self.camera = pylon.InstantCamera(pylon.TlFactory.GetInstance().CreateFirstDevice())
-        self.camera.Open()
+        if self.is_connected():
+            self.camera = self.add_camera(MODEL)
 
+        self.camera.Open()
         self.camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
 
         # self.timer.timeout.connect(self.update_frame)
