@@ -1,314 +1,391 @@
-import os
-import sys
-from ctypes import c_ubyte
+"""MindVision camera controls and their adapter to the shared viewer."""
 
-import cv2
+from __future__ import annotations
+
+from ctypes import c_ubyte
+from typing import TYPE_CHECKING
+
 import mvsdk
 import numpy as np
-from PySide6 import QtCore
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QImage, QIntValidator, QPixmap
-from PySide6.QtWidgets import (
-    QApplication,
-    QComboBox,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from numpy.typing import NDArray
+from PySide6.QtCore import QCoreApplication, QLocale, QTimer
+from PySide6.QtGui import QDoubleValidator, QImage, QIntValidator
+
+if TYPE_CHECKING:
+    from ui import CameraWindow
 
 
-# 确定平台插件的路径
-if hasattr(sys, "_MEIPASS"):
-    plugin_path = os.path.join(sys._MEIPASS, "PySide6", "plugins", "platforms")
-else:
-    plugin_path = os.path.join(os.path.dirname(QtCore.__file__), "plugins", "platforms")
-
-os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plugin_path
+def _check_status(status: int) -> None:
+    if status != mvsdk.CAMERA_STATUS_SUCCESS:
+        raise mvsdk.CameraException(status)
 
 
-class CameraDriver(QWidget):
-    """MindVision version of the original Basler viewer.
+class CameraDriver:
+    AcquisitionMode_Continuous = "Continuous"
+    ExposureMode_Timed = "Timed"
+    ExposureAuto_Off = "Off"
+    ExposureAuto_Once = "Once"
+    ExposureAuto_Continuous = "Continuous"
+    GainAuto_Off = "Off"
+    PixelFormat_Mono8 = "Mono8"
+    PixelFormat_BGR8 = "BGR8"
+    PixelFormat_RGB8 = "RGB8"
 
-    保持原有界面与函数名基本一致，仅将底层相机实现替换为 MindVision SDK。
-    """
+    _OUTPUT_FORMATS = {
+        PixelFormat_Mono8: mvsdk.CAMERA_MEDIA_TYPE_MONO8,
+        PixelFormat_BGR8: mvsdk.CAMERA_MEDIA_TYPE_BGR8,
+        PixelFormat_RGB8: mvsdk.CAMERA_MEDIA_TYPE_RGB8,
+    }
+    _FRAME_FORMATS = {
+        mvsdk.CAMERA_MEDIA_TYPE_MONO8: (1, QImage.Format.Format_Grayscale8),
+        mvsdk.CAMERA_MEDIA_TYPE_BGR8: (3, QImage.Format.Format_BGR888),
+        mvsdk.CAMERA_MEDIA_TYPE_RGB8: (3, QImage.Format.Format_RGB888),
+    }
+    _MAX_FRAME_RATE = 2**31 - 1
 
-    def __init__(self, ui = None):
-        if isinstance(ui, QWidget):
-            self.ui = ui
-
-        # self.setWindowTitle("MindVision Infrared Camera Viewer")
-
-        # self.exposure_mode_label = QLabel("Exposure Mode:", self)
-        # self.exposure_mode_edit = QComboBox(self)
-        # MindVision 实际只支持常规曝光控制，TriggerWidth 不做映射。
-        self.ui.exposure_mode_edit.addItems(["Timed"])
-
-        # self.exposure_time_label = QLabel("Exposure Time (us):", self)
-        # self.exposure_time_edit = QLineEdit(self)
-        # self.exposure_time_edit.setValidator(QIntValidator(1, 10000000))
-        # self.exposure_time_edit.setText("30000")
-        #
-        # self.auto_exposure_label = QLabel("Auto Exposure:", self)
-        # self.auto_exposure_edit = QComboBox(self)
-        # self.auto_exposure_edit.addItems(["Off", "Once", "Continuous"])
-        #
-        # self.auto_gain_label = QLabel("Auto Gain:", self)
-        # self.auto_gain_edit = QComboBox(self)
-        # self.auto_gain_edit.addItems(["Off", "Once", "Continuous"])
-        self.ui.auto_gain_edit.setEnabled(False)
-
-        # self.gain_label = QLabel("Gain:", self)
-        # self.gain_edit = QLineEdit(self)
-        # self.gain_edit.setValidator(QIntValidator(0, 255))
-        # self.gain_edit.setText("0")
-
-        # self.set_parameters_button = QPushButton("Set Parameters", self)
-        # self.set_parameters_button.clicked.connect(self.set_camera_parameters)
-
-        # self.open_button = QPushButton("Open Camera", self)
-        # self.open_button.clicked.connect(self.start_camera)
-
-        # self.close_button = QPushButton("Close Camera", self)
-        # self.close_button.clicked.connect(self.close_camera)
-
-        # self.image_label = QLabel(self)
-        # self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        # self.image_label.setAlignment(Qt.AlignCenter)
-
-        # self.layout = QVBoxLayout()
-        # self.layout.addWidget(self.exposure_mode_label)
-        # self.layout.addWidget(self.exposure_mode_edit)
-        # self.layout.addWidget(self.exposure_time_label)
-        # self.layout.addWidget(self.exposure_time_edit)
-        # self.layout.addWidget(self.auto_exposure_label)
-        # self.layout.addWidget(self.auto_exposure_edit)
-        # self.layout.addWidget(self.auto_gain_label)
-        # self.layout.addWidget(self.auto_gain_edit)
-        # self.layout.addWidget(self.gain_label)
-        # self.layout.addWidget(self.gain_edit)
-        # self.layout.addWidget(self.set_parameters_button)
-        # self.layout.addWidget(self.open_button)
-        # self.layout.addWidget(self.close_button)
-        # self.layout.addWidget(self.image_label)
-        # self.setLayout(self.layout)
-
-        self.camera = None
-        self.camera_cap = None
-        self.frame_buffer = None
-        self.frame_buffer_size = 0
-        self.is_mono = False
-        # self.timer = QTimer(self)
-        # self.timer.timeout.connect(self.update_frame)
-
+    def __init__(self, ui: CameraWindow | None = None) -> None:
+        self.ui = ui
+        self.camera: int | None = None
+        self.camera_cap: mvsdk.tSdkCameraCapbility | None = None
+        self._frame_buffer: int | None = None
+        self._frame_buffer_size = 0
+        self._frame: NDArray[np.uint8] | None = None
+        self._frame_format = QImage.Format.Format_Invalid
+        self._streaming = False
+        self._frame_rate_supported = False
         self._sdk_initialized = False
+        self._auto_exposure_timer = QTimer()
+        self._auto_exposure_timer.setSingleShot(True)
+        self._auto_exposure_timer.timeout.connect(self._finish_auto_exposure)
 
-    def _init_sdk_once(self):
+        if ui is not None:
+            ui.acquisition_mode_edit.clear()
+            ui.acquisition_mode_edit.addItem(self.AcquisitionMode_Continuous)
+            ui.exposure_mode_edit.clear()
+            ui.exposure_mode_edit.addItem(self.ExposureMode_Timed)
+            ui.auto_gain_edit.setEnabled(False)
+            ui.acquisition_frame_rate_edit.setValidator(
+                QIntValidator(0, self._MAX_FRAME_RATE, ui.acquisition_frame_rate_edit)
+            )
+            ui.acquisition_frame_rate_edit.setPlaceholderText("Enter 0 for maximum")
+            validator = QDoubleValidator(ui.exposure_time_edit)
+            validator.setLocale(QLocale.c())
+            validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+            validator.setBottom(0)
+            ui.exposure_time_edit.setValidator(validator)
+            self._update_ui_capabilities()
+
+    def get_devices(self) -> list[mvsdk.tSdkCameraDevInfo]:
         if not self._sdk_initialized:
-            mvsdk.CameraSdkInit(1)
+            _check_status(mvsdk.CameraSdkInit(1))
             self._sdk_initialized = True
+        devices = mvsdk.CameraEnumerateDevice()
+        status = mvsdk.GetLastError()
+        if status == mvsdk.CAMERA_STATUS_NO_DEVICE_FOUND:
+            return []
+        _check_status(status)
+        return devices
 
-    def _apply_output_format(self):
-        if self.camera is None:
-            return
-        if self.is_mono:
-            mvsdk.CameraSetIspOutFormat(self.camera, mvsdk.CAMERA_MEDIA_TYPE_MONO8)
-        else:
-            mvsdk.CameraSetIspOutFormat(self.camera, mvsdk.CAMERA_MEDIA_TYPE_BGR8)
+    def get_model_names(self) -> list[str]:
+        return [device.GetProductName() for device in self.get_devices()]
 
-    def _allocate_frame_buffer(self):
+    def is_connected(self, model_name: str | None = None) -> bool:
+        models = self.get_model_names()
+        return bool(models) if model_name is None else model_name in models
+
+    def add_camera(self, model_name: str | None = None) -> int | None:
+        """Open the first available camera, optionally matching its product name."""
+        for device in self.get_devices():
+            if model_name is None or device.GetProductName() == model_name:
+                return mvsdk.CameraInit(device, -1, -1)
+        return None
+
+    def set_acquisition_mode(self, mode: str) -> bool:
+        if self.camera is None or mode != self.AcquisitionMode_Continuous:
+            return False
+        _check_status(mvsdk.CameraSetTriggerMode(self.camera, 0))
+        return True
+
+    def set_acquisition_frame_rate(self, framerate: float) -> bool:
+        """Set integer frames per second, with zero selecting the maximum."""
+        if self.camera is None or not self._frame_rate_supported:
+            return False
+        if not 0 <= framerate <= self._MAX_FRAME_RATE or framerate != int(framerate):
+            return False
+
+        status = mvsdk.CameraSetFrameRate(self.camera, int(framerate))
+        if status == mvsdk.CAMERA_STATUS_NOT_SUPPORTED:
+            self._frame_rate_supported = False
+            if self.ui is not None:
+                self.ui.acquisition_frame_rate_edit.setEnabled(False)
+            return False
+        if status in (
+            mvsdk.CAMERA_STATUS_PARAMETER_INVALID,
+            mvsdk.CAMERA_STATUS_PARAMETER_OUT_OF_BOUND,
+            mvsdk.CAMERA_STATUS_OUT_OF_RANGE,
+        ):
+            return False
+        _check_status(status)
+        return True
+
+    def _pixel_formats(self) -> tuple[str, ...]:
         if self.camera_cap is None:
-            return
+            return ()
+        if self.camera_cap.sIspCapacity.bMonoSensor:
+            return (self.PixelFormat_Mono8,)
+        return (self.PixelFormat_BGR8, self.PixelFormat_RGB8)
 
-        channels = 1 if self.is_mono else 3
-        width_max = self.camera_cap.sResolutionRange.iWidthMax
-        height_max = self.camera_cap.sResolutionRange.iHeightMax
-        self.frame_buffer_size = width_max * height_max * channels
+    def set_pixel_format(self, pixel_format: str) -> bool:
+        if self.camera is None or pixel_format not in self._pixel_formats():
+            return False
+        _check_status(mvsdk.CameraSetIspOutFormat(self.camera, self._OUTPUT_FORMATS[pixel_format]))
+        return True
 
-        if self.frame_buffer is not None:
-            mvsdk.CameraAlignFree(self.frame_buffer)
-            self.frame_buffer = None
+    def set_exposure_auto(self, auto: str) -> bool:
+        if self.camera is None or self.camera_cap is None:
+            return False
+        if auto not in (self.ExposureAuto_Off, self.ExposureAuto_Once, self.ExposureAuto_Continuous):
+            return False
+        if not self.camera_cap.sIspCapacity.bAutoExposure:
+            return auto == self.ExposureAuto_Off
+        if auto == self.ExposureAuto_Once and QCoreApplication.instance() is None:
+            return False
 
-        self.frame_buffer = mvsdk.CameraAlignMalloc(self.frame_buffer_size, 16)
-        if not self.frame_buffer:
-            raise RuntimeError("Failed to allocate frame buffer.")
+        _check_status(mvsdk.CameraSetAeState(self.camera, auto != self.ExposureAuto_Off))
+        self._auto_exposure_timer.stop()
+        if auto == self.ExposureAuto_Once:
+            # The SDK exposes an on/off switch. Give AE time to settle before locking it.
+            self._auto_exposure_timer.start(800)
+        return True
 
-    def start_camera(self):
+    def _finish_auto_exposure(self) -> None:
+        try:
+            self.set_exposure_auto(self.ExposureAuto_Off)
+        except mvsdk.CameraException as exc:
+            if self.ui is not None:
+                self.ui.image_label.setText(f"Could not finish auto exposure: {exc}")
+
+    def set_exposure_mode(self, mode: str) -> bool:
+        return self.camera is not None and mode == self.ExposureMode_Timed
+
+    def _manual_exposure_active(self) -> bool:
+        if self.camera is None or self.camera_cap is None:
+            return False
+        capacity = self.camera_cap.sIspCapacity
+        if not capacity.bManualExposure:
+            return False
+        if not capacity.bAutoExposure:
+            return True
+        active = mvsdk.CameraGetAeState(self.camera)
+        _check_status(mvsdk.GetLastError())
+        return not active
+
+    def set_exposure_time(self, us: float) -> bool:
+        if self.camera is None or not self._manual_exposure_active():
+            return False
+        minimum, maximum, _ = mvsdk.CameraGetExposureTimeRange(self.camera)
+        _check_status(mvsdk.GetLastError())
+        if not (0 < us and minimum <= us <= maximum):
+            return False
+        _check_status(mvsdk.CameraSetExposureTime(self.camera, us))
+        return True
+
+    def get_exposure_time(self) -> float | None:
+        if self.camera is None:
+            return None
+        exposure = mvsdk.CameraGetExposureTime(self.camera)
+        _check_status(mvsdk.GetLastError())
+        return exposure
+
+    def set_gain_auto(self, auto: str) -> bool:
+        # Automatic gain is managed by AE. The SDK has no separate GainAuto control.
+        return self.camera is not None and auto == self.GainAuto_Off
+
+    def set_gain(self, gain: float) -> bool:
+        """Set the SDK's integer analog gain value."""
+        if self.camera is None or self.camera_cap is None or not self._manual_exposure_active():
+            return False
+        limits = self.camera_cap.sExposeDesc
+        if not limits.uiAnalogGainMin <= gain <= limits.uiAnalogGainMax or gain != int(gain):
+            return False
+        _check_status(mvsdk.CameraSetAnalogGain(self.camera, int(gain)))
+        return True
+
+    def get_gain(self) -> int | None:
+        if self.camera is None:
+            return None
+        gain = mvsdk.CameraGetAnalogGain(self.camera)
+        _check_status(mvsdk.GetLastError())
+        return gain
+
+    def set_trigger_selector(self, trigger: str) -> bool:
+        """MindVision has no Basler-style TriggerSelector setting."""
+        return False
+
+    def start(self) -> None:
+        if self.camera is not None and not self._streaming:
+            _check_status(mvsdk.CameraPlay(self.camera))
+            self._streaming = True
+
+    def stop(self) -> None:
+        if self.camera is not None and self._streaming:
+            # CameraStop is for teardown. Pause still permits parameter writes.
+            _check_status(mvsdk.CameraPause(self.camera))
+            self._streaming = False
+            self._frame = None
+
+    def start_camera(self, model_name: str | None = None) -> None:
         self.close_camera()
-        self._init_sdk_once()
-
-        dev_list = mvsdk.CameraEnumerateDevice()
-        if not dev_list:
-            self.ui.image_label.setText("No MindVision camera found")
-            return
-
-        dev_info = dev_list[0]
+        self.camera = self.add_camera(model_name)
+        if self.camera is None:
+            detail = f" ({model_name})" if model_name is not None else ""
+            raise RuntimeError(f"No MindVision camera found{detail}")
 
         try:
-            self.camera = mvsdk.CameraInit(dev_info, -1, -1)
             self.camera_cap = mvsdk.CameraGetCapability(self.camera)
-            self.is_mono = bool(self.camera_cap.sIspCapacity.bMonoSensor)
+            _check_status(mvsdk.GetLastError())
+            formats = self._pixel_formats()
+            self.set_acquisition_mode(self.AcquisitionMode_Continuous)
+            self.set_pixel_format(formats[0])
 
-            self._apply_output_format()
+            resolution = self.camera_cap.sResolutionRange
+            channels = 1 if formats[0] == self.PixelFormat_Mono8 else 3
+            self._frame_buffer_size = resolution.iWidthMax * resolution.iHeightMax * channels
+            if self._frame_buffer_size <= 0:
+                raise RuntimeError("The camera reported an invalid frame size.")
+            self._frame_buffer = mvsdk.CameraAlignMalloc(self._frame_buffer_size, 16)
+            if not self._frame_buffer:
+                raise RuntimeError("Could not allocate the MindVision frame buffer.")
 
-            # 连续采集模式
-            mvsdk.CameraSetTriggerMode(self.camera, 0)
-            mvsdk.CameraPlay(self.camera)
-
-            self._allocate_frame_buffer()
-            self.set_camera_parameters()
-            # self.timer.start(30)
-            self.ui.image_label.setText("")
-        except Exception as exc:
-            self.ui.image_label.setText(f"Open camera failed: {exc}")
-            self.close_camera()
-
-    def close_camera(self):
-        # self.timer.stop()
-
-        if self.camera is not None:
             try:
-                mvsdk.CameraStop(self.camera)
-            except Exception:
-                pass
-            try:
-                mvsdk.CameraUnInit(self.camera)
-            except Exception:
-                pass
-            self.camera = None
+                mvsdk.CameraGetFrameRate(self.camera)
+            except mvsdk.CameraException:
+                # The numeric FPS API is available only on some camera models.
+                self._frame_rate_supported = False
+            else:
+                self._frame_rate_supported = True
 
-        if self.frame_buffer is not None:
-            try:
-                mvsdk.CameraAlignFree(self.frame_buffer)
-            except Exception:
-                pass
-            self.frame_buffer = None
-
-        self.camera_cap = None
-        self.is_mono = False
-
-    def _set_manual_exposure_and_gain(self):
-        exposure_text = self.ui.exposure_time_edit.text().strip()
-        gain_text = self.ui.gain_edit.text().strip()
-
-        if exposure_text:
-            mvsdk.CameraSetExposureTime(self.camera, float(exposure_text))
-
-        if gain_text:
-            # MindVision 的 gain 是模拟增益；手册说明仅在手动曝光模式时手动调节有效。
-            mvsdk.CameraSetAnalogGain(self.camera, int(gain_text))
-
-    def _set_auto_exposure_mode(self, mode_text):
-        if mode_text == "Off":
-            mvsdk.CameraSetAeState(self.camera, 0)
-            return
-
-        # MindVision SDK 的 Python 接口中是开/关自动曝光。
-        # 为了尽量保持 Basler 原程序的 UI 语义：
-        # - Continuous: 直接开启自动曝光
-        # - Once: 开启自动曝光，短暂稳定后自动关闭
-        mvsdk.CameraSetAeState(self.camera, 1)
-        if mode_text == "Once":
-            QTimer.singleShot(800, self._disable_auto_exposure_if_camera_alive)
-
-    def _set_auto_gain_mode(self, mode_text):
-        # MindVision 手册里没有独立的 GainAuto=Off/Once/Continuous 三态接口；
-        # 亮度自动调节由自动曝光统一管理。因此这里尽量兼容原 UI：
-        # 只要用户选择了 Auto Gain 的 Once/Continuous，就开启 AE。
-        if mode_text == "Off":
-            return
-
-        mvsdk.CameraSetAeState(self.camera, 1)
-        if mode_text == "Once":
-            QTimer.singleShot(800, self._disable_auto_exposure_if_camera_alive)
-
-    def _disable_auto_exposure_if_camera_alive(self):
-        if self.camera is None:
-            return
-        try:
-            mvsdk.CameraSetAeState(self.camera, 0)
+            self._update_ui_capabilities()
+            self.start()
         except Exception:
-            pass
+            self.close_camera()
+            raise
 
-    def set_camera_parameters(self):
-        if self.camera is None:
-            return
-
+    def close_camera(self) -> None:
+        self._auto_exposure_timer.stop()
+        camera, self.camera = self.camera, None
+        buffer, self._frame_buffer = self._frame_buffer, None
+        self.camera_cap = None
+        self._streaming = False
+        self._frame = None
+        self._frame_buffer_size = 0
+        self._frame_rate_supported = False
         try:
-            # 先设置为连续采集。
-            mvsdk.CameraSetTriggerMode(self.camera, 0)
+            if camera is not None:
+                try:
+                    mvsdk.CameraStop(camera)
+                finally:
+                    _check_status(mvsdk.CameraUnInit(camera))
+        finally:
+            if buffer:
+                mvsdk.CameraAlignFree(buffer)
+            self._update_ui_capabilities()
 
-            exposure_mode = self.ui.exposure_mode_edit.currentText()
-            auto_exposure = self.ui.auto_exposure_edit.currentText()
-            auto_gain = self.ui.auto_gain_edit.currentText()
-
-            # TriggerWidth 在 MindVision 这套接口里没有与 Basler 完全一致的直接映射。
-            # 为了保持函数功能可用，这里退化为普通手动/自动曝光控制。
-            if exposure_mode == "TriggerWidth":
-                self.ui.image_label.setText(
-                    "MindVision SDK does not provide Basler-style TriggerWidth exposure in this demo; using Timed mode."
+    def _update_ui_capabilities(self) -> None:
+        if self.ui is None:
+            return
+        ui = self.ui
+        formats = self._pixel_formats()
+        ui.pixel_format_edit.clear()
+        ui.pixel_format_edit.addItems(formats)
+        ui.pixel_format_edit.setEnabled(bool(formats))
+        ui.acquisition_frame_rate_edit.setEnabled(self._frame_rate_supported)
+        capacity = self.camera_cap.sIspCapacity if self.camera_cap is not None else None
+        manual = capacity is not None and bool(capacity.bManualExposure)
+        auto = capacity is not None and bool(capacity.bAutoExposure)
+        ui.exposure_time_edit.setEnabled(manual)
+        ui.gain_edit.setEnabled(manual)
+        ui.auto_exposure_edit.setEnabled(auto)
+        if not auto:
+            ui.auto_exposure_edit.setCurrentText(self.ExposureAuto_Off)
+        if self.camera_cap is not None:
+            gain_limits = self.camera_cap.sExposeDesc
+            ui.gain_edit.validator().setRange(gain_limits.uiAnalogGainMin, gain_limits.uiAnalogGainMax)
+            if auto:
+                state = mvsdk.CameraGetAeState(self.camera)
+                _check_status(mvsdk.GetLastError())
+                ui.auto_exposure_edit.setCurrentText(
+                    self.ExposureAuto_Continuous if state else self.ExposureAuto_Off
                 )
 
-            if auto_exposure == "Off" and auto_gain == "Off":
-                mvsdk.CameraSetAeState(self.camera, 0)
-                self._set_manual_exposure_and_gain()
-            else:
-                self._set_auto_exposure_mode(auto_exposure)
-                self._set_auto_gain_mode(auto_gain)
-                if auto_exposure == "Off" and auto_gain != "Off":
-                    # 尽力兼容原 UI：MindVision 中没有独立自动增益，因此仍通过 AE 实现。
-                    self.ui.image_label.setText(
-                        "MindVision SDK has no separate GainAuto mode; Auto Gain is approximated with Auto Exposure."
-                    )
-        except Exception as exc:
-            self.ui.image_label.setText(f"Set parameters failed: {exc}")
-
-    def update_frame(self):
-        if self.camera is None or self.frame_buffer is None:
+    def set_camera_parameters(self) -> None:
+        if self.camera is None or self.ui is None:
             return
+        ui = self.ui
+        was_streaming = self._streaming
+        self.stop()
+        try:
+            self.set_acquisition_mode(ui.acquisition_mode_edit.currentText())
+            self.set_pixel_format(ui.pixel_format_edit.currentText())
+            fps = ui.acquisition_frame_rate_edit
+            if fps.isEnabled() and fps.hasAcceptableInput():
+                value, ok = fps.validator().locale().toInt(fps.text())
+                if ok:
+                    self.set_acquisition_frame_rate(value)
+
+            exposure_auto = ui.auto_exposure_edit.currentText()
+            self.set_exposure_auto(exposure_auto)
+            self.set_gain_auto(ui.auto_gain_edit.currentText())
+            if exposure_auto == self.ExposureAuto_Off:
+                if self.set_exposure_mode(ui.exposure_mode_edit.currentText()):
+                    exposure = ui.exposure_time_edit
+                    if exposure.isEnabled() and exposure.hasAcceptableInput():
+                        value, ok = exposure.validator().locale().toDouble(exposure.text())
+                        if ok:
+                            self.set_exposure_time(value)
+                gain = ui.gain_edit
+                if gain.isEnabled() and gain.hasAcceptableInput():
+                    value, ok = gain.validator().locale().toInt(gain.text())
+                    if ok:
+                        self.set_gain(value)
+        finally:
+            if was_streaming:
+                self.start()
+
+    def update_frame(self) -> NDArray[np.uint8] | None:
+        if self.camera is None or not self._frame_buffer or not self._streaming:
+            return None
+        try:
+            raw_data, header = mvsdk.CameraGetImageBuffer(self.camera, 1)
+        except mvsdk.CameraException as exc:
+            if exc.error_code == mvsdk.CAMERA_STATUS_TIME_OUT:
+                return None
+            raise
 
         try:
-            raw_data, frame_head = mvsdk.CameraGetImageBuffer(self.camera, 200)
-            try:
-                mvsdk.CameraImageProcess(self.camera, raw_data, self.frame_buffer, frame_head)
-            finally:
-                mvsdk.CameraReleaseImageBuffer(self.camera, raw_data)
+            status = mvsdk.CameraImageProcess(self.camera, raw_data, self._frame_buffer, header)
+        finally:
+            release_status = mvsdk.CameraReleaseImageBuffer(self.camera, raw_data)
+        _check_status(status)
+        _check_status(release_status)
 
-            channels = 1 if frame_head.uiMediaType == mvsdk.CAMERA_MEDIA_TYPE_MONO8 else 3
-            frame_data = (c_ubyte * frame_head.uBytes).from_address(self.frame_buffer)
-            frame = np.frombuffer(frame_data, dtype=np.uint8)
-            frame = frame.reshape((frame_head.iHeight, frame_head.iWidth, channels))
-            if channels == 1:
-                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
-            else:
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        frame_format = self._FRAME_FORMATS.get(header.uiMediaType)
+        if frame_format is None:
+            raise RuntimeError("The SDK returned an unsupported image format.")
+        channels, image_format = frame_format
+        height, width = header.iHeight, header.iWidth
+        size = height * width * channels
+        if height <= 0 or width <= 0 or size != header.uBytes or size > self._frame_buffer_size:
+            raise RuntimeError("The SDK returned an invalid image size.")
+        buffer = (c_ubyte * size).from_address(self._frame_buffer)
+        shape = (height, width) if channels == 1 else (height, width, channels)
+        self._frame = np.frombuffer(buffer, dtype=np.uint8).reshape(shape).copy()
+        self._frame_format = image_format
+        return self._frame
 
-            h, w = frame.shape[:2]
-            bytes_per_line = frame.strides[0]
-            self.q_img = QImage(frame.data, w, h, bytes_per_line, QImage.Format_RGB888)
-            # pixmap = QPixmap.fromImage(q_img)
-            # self.image_label.setPixmap(
-            #     pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            # )
-        except mvsdk.CameraException as exc:
-            if exc.error_code != mvsdk.CAMERA_STATUS_TIME_OUT:
-                self.ui.image_label.setText(f"Grab frame failed: {exc}")
-        except Exception as exc:
-            self.ui.image_label.setText(f"Update frame failed: {exc}")
-
-    def get_qimg(self):
-        return self.q_img
-
-    def closeEvent(self, event):
-        self.close_camera()
-        super().closeEvent(event)
-
-
-if __name__ == "__main__":
-    pass
-    # app = QApplication(sys.argv)
-    # viewer = CameraViewer()
-    # viewer.show()
-    # sys.exit(app.exec())
+    def get_qimg(self) -> QImage:
+        frame = self._frame
+        if frame is None:
+            return QImage()
+        height, width = frame.shape[:2]
+        return QImage(frame.data, width, height, frame.strides[0], self._frame_format).copy()

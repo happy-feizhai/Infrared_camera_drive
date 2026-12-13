@@ -2,10 +2,11 @@
 
 import importlib
 import sys
+from types import ModuleType
 
 from PySide6.QtWidgets import *
 from PySide6.QtCore import QLocale, QTimer, Qt
-from PySide6.QtGui import QDoubleValidator, QImage, QPixmap, QIntValidator
+from PySide6.QtGui import QCloseEvent, QDoubleValidator, QPixmap, QIntValidator
 
 DRIVER_MODULES = {
     "MindVision": "infrared_camera_drive_mindvision",
@@ -14,11 +15,11 @@ DRIVER_MODULES = {
 
 
 class CameraSelectionDialog(QDialog):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Select Camera")
         self.setFixedSize(280, 140)
-        self.driver_module = None
+        self.driver_module: ModuleType | None = None
         self.camera_type_edit = QComboBox(self)
         self.camera_type_edit.addItems(DRIVER_MODULES)
         self.confirm_button = QPushButton("Confirm", self)
@@ -30,7 +31,7 @@ class CameraSelectionDialog(QDialog):
         layout.addWidget(self.camera_type_edit)
         layout.addWidget(self.confirm_button)
 
-    def accept(self):
+    def accept(self) -> None:
         camera_type = self.camera_type_edit.currentText()
         try:
             # Loading only this module also loads only the selected vendor's SDK.
@@ -45,7 +46,7 @@ class CameraSelectionDialog(QDialog):
         super().accept()
 
 class CameraWindow(QWidget):
-    def __init__(self, camera_type):
+    def __init__(self, camera_type: str) -> None:
         super().__init__()
         self.setWindowTitle(camera_type + "Camera Viewer")
         self.camera_type = camera_type
@@ -119,40 +120,63 @@ class CameraWindow(QWidget):
 
 
 class MainWindow(CameraWindow):
-    def __init__(self, camera_type, driver_module):
+    def __init__(self, camera_type: str, driver_module: ModuleType) -> None:
         super().__init__(camera_type)
         self.driver = driver_module.CameraDriver(self)
-        self.set_parameters_button.clicked.connect(self.driver.set_camera_parameters)
+        self.set_parameters_button.clicked.connect(self.set_camera_parameters)
         self.open_button.clicked.connect(self.start_camera)
         self.close_button.clicked.connect(self.close_camera)
 
         self.timer = QTimer(self)
-
-    def start_camera(self):
-        self.driver.start_camera()
         self.timer.timeout.connect(self.update_frame)
+
+    def start_camera(self) -> None:
+        self.timer.stop()
+        self.image_label.clear()
+        try:
+            self.driver.start_camera()
+        except Exception as exc:
+            self.image_label.setText(f"Open camera failed: {exc}")
+            return
         self.timer.start(30)
 
-    def update_frame(self):
-        frame = self.driver.update_frame()
-        if self.camera_type == "Basler" and frame is None:
+    def set_camera_parameters(self) -> None:
+        try:
+            self.driver.set_camera_parameters()
+        except Exception as exc:
+            self.image_label.setText(f"Set parameters failed: {exc}")
+
+    def update_frame(self) -> None:
+        try:
+            if self.driver.update_frame() is None:
+                return
+            image = self.driver.get_qimg()
+        except Exception as exc:
+            self.image_label.setText(f"Grab frame failed: {exc}")
             return
-        qimg = self.driver.get_qimg()
-        pixmap = QPixmap.fromImage(qimg)
+        pixmap = QPixmap.fromImage(image)
         self.image_label.setPixmap(pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio))
 
-    def close_camera(self):
-        self.driver.close_camera()
+    def close_camera(self) -> None:
         self.timer.stop()
+        self.image_label.clear()
+        try:
+            self.driver.close_camera()
+        except Exception as exc:
+            self.image_label.setText(f"Close camera failed: {exc}")
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.close_camera()
+        super().closeEvent(event)
 
 
-def main():
+def main() -> int:
     app = QApplication(sys.argv)
     # Closing the selection dialog must not terminate the application before
     # the main window has been created. Cancel still returns without an event loop.
     app.setQuitOnLastWindowClosed(False)
     selection = CameraSelectionDialog()
-    if selection.exec() != QDialog.Accepted:
+    if selection.exec() != QDialog.Accepted or selection.driver_module is None:
         return 0
     window = MainWindow(selection.camera_type_edit.currentText(), selection.driver_module)
     window.show()

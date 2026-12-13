@@ -1149,6 +1149,21 @@ def CameraGetFrameSpeed(hCamera):
 	SetLastError(err_code)
 	return piFrameSpeed.value
 
+def CameraSetFrameRate(hCamera: int, rate_hz: int) -> int:
+	set_rate = getattr(_sdk, "CameraSetFrameRate", None)
+	err_code = CAMERA_STATUS_NOT_SUPPORTED if set_rate is None else set_rate(hCamera, rate_hz)
+	SetLastError(err_code)
+	return err_code
+
+def CameraGetFrameRate(hCamera: int) -> int:
+	get_rate = getattr(_sdk, "CameraGetFrameRate", None)
+	rate_hz = c_int()
+	err_code = CAMERA_STATUS_NOT_SUPPORTED if get_rate is None else get_rate(hCamera, byref(rate_hz))
+	SetLastError(err_code)
+	if err_code != CAMERA_STATUS_SUCCESS:
+		raise CameraException(err_code)
+	return rate_hz.value
+
 def CameraSetParameterMode(hCamera, iMode):
 	err_code = _sdk.CameraSetParameterMode(hCamera, iMode)
 	SetLastError(err_code)

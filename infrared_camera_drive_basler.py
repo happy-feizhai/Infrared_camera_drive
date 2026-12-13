@@ -3,7 +3,6 @@ from PySide6 import QtCore
 from PySide6.QtWidgets import *
 from PySide6.QtGui import QImage, QPixmap, QIntValidator
 from PySide6.QtCore import QTimer, Qt
-from pyparsing.tools.cvt_pyparsing_pep8_names import camel_to_snake
 from pypylon import pylon
 import cv2
 
