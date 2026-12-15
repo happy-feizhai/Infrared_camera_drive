@@ -1,8 +1,18 @@
-#coding=utf-8
+import sys
+import time
+from pathlib import Path
+
 import cv2
 import numpy as np
-import mvsdk
-import time
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+if __package__ and "." in __package__:
+    from .. import mvsdk
+else:
+    import mvsdk
+
 
 class App(object):
 	def __init__(self):
@@ -82,7 +92,7 @@ class App(object):
 
 		mvsdk.CameraImageProcess(hCamera, pRawData, pFrameBuffer, FrameHead)
 		mvsdk.CameraReleaseImageBuffer(hCamera, pRawData)
-		
+
 		# 此时图片已经存储在pFrameBuffer中，对于彩色相机pFrameBuffer=RGB数据，黑白相机pFrameBuffer=8位灰度数据
 		# 把pFrameBuffer转换成opencv的图像格式以进行后续算法处理
 		frame_data = (mvsdk.c_ubyte * FrameHead.uBytes).from_address(pFrameBuffer)
@@ -101,4 +111,6 @@ def main():
 	finally:
 		cv2.destroyAllWindows()
 
-main()
+
+if __name__ == "__main__":
+    main()

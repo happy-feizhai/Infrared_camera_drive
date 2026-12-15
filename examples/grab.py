@@ -1,5 +1,14 @@
-#coding=utf-8
-import mvsdk
+import sys
+from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+if __package__ and "." in __package__:
+    from .. import mvsdk
+else:
+    import mvsdk
+
 
 def main():
 	# 枚举相机
@@ -8,7 +17,7 @@ def main():
 	if nDev < 1:
 		print("No camera was found!")
 		return
-		
+
 	for i, DevInfo in enumerate(DevList):
 		print("{}: {} {}".format(i, DevInfo.GetFriendlyName(), DevInfo.GetPortType()))
 	i = 0 if nDev == 1 else int(input("Select camera: "))
@@ -56,7 +65,7 @@ def main():
 		pRawData, FrameHead = mvsdk.CameraGetImageBuffer(hCamera, 2000)
 		mvsdk.CameraImageProcess(hCamera, pRawData, pFrameBuffer, FrameHead)
 		mvsdk.CameraReleaseImageBuffer(hCamera, pRawData)
-		
+
 		# 此时图片已经存储在pFrameBuffer中，对于彩色相机pFrameBuffer=RGB数据，黑白相机pFrameBuffer=8位灰度数据
 		# 该示例中我们只是把图片保存到硬盘文件中
 		status = mvsdk.CameraSaveImage(hCamera, "./grab.bmp", pFrameBuffer, FrameHead, mvsdk.FILE_BMP, 100)
@@ -108,4 +117,6 @@ def PrintCapbility(cap):
 		desc = cap.pBayerDecAlmHdDesc[i]
 		print("{}: {}".format(desc.iIndex, desc.GetDescription()) )
 
-main()
+
+if __name__ == "__main__":
+    main()

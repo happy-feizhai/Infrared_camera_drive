@@ -1,22 +1,15 @@
-from __future__ import annotations
+"""Basler acquisition and device settings."""
 
-from typing import TYPE_CHECKING
+from math import isfinite
 
-import cv2
 import numpy as np
 from numpy.typing import NDArray
 from pypylon import pylon
-
-if TYPE_CHECKING:
-    from PySide6.QtGui import QImage
-    from ui import CameraWindow
 
 MODEL_NAME = "acA2040-90umNIR"
 
 
 class CameraDriver:
-
-
     ExposureMode_Timed = "Timed"
     ExposureMode_TriggerWidth = "TriggerWidth"
 
@@ -46,7 +39,7 @@ class CameraDriver:
 
     def __init__(self) -> None:
         self.camera: pylon.InstantCamera | None = None
-        self._frame: NDArray[np.uint8 | np.uint16] | None = None
+        self.model_name: str | None = None
 
     def get_devices(self) -> tuple[pylon.DeviceInfo, ...]:
         return pylon.TlFactory.GetInstance().EnumerateDevices()
@@ -55,8 +48,14 @@ class CameraDriver:
         devices = self.get_devices()
         return [device.GetModelName() for device in devices]
 
-    def is_connected(self) -> bool:
-        return MODEL_NAME in self.get_model_names()
+    def is_connected(self, model_name: str | None = None) -> bool:
+        return (model_name or MODEL_NAME) in self.get_model_names()
+
+    def is_open(self) -> bool:
+        return self.camera is not None and self.camera.IsOpen()
+
+    def is_streaming(self) -> bool:
+        return self.camera is not None and self.camera.IsGrabbing()
 
     def add_camera(self, model_name: str) -> pylon.InstantCamera:
         tlf = pylon.TlFactory.GetInstance()
@@ -65,11 +64,19 @@ class CameraDriver:
                 return pylon.InstantCamera(tlf.CreateDevice(device))
         raise RuntimeError(f"No Basler camera found ({model_name})")
 
-    def start_camera(self, model_name: str = MODEL_NAME) -> None:
+    def open(self, model_name: str | None = None) -> None:
         self.close_camera()
-        self.camera = self.add_camera(model_name)
+        self.camera = self.add_camera(model_name or MODEL_NAME)
         try:
             self.camera.Open()
+            self.model_name = model_name or MODEL_NAME
+        except Exception:
+            self.close_camera()
+            raise
+
+    def start_camera(self, model_name: str = MODEL_NAME) -> None:
+        self.open(model_name)
+        try:
             self.start()
         except Exception:
             self.close_camera()
@@ -83,62 +90,111 @@ class CameraDriver:
             self.stop()
         finally:
             self.camera = None
-            self._frame = None
+            self.model_name = None
             camera.Close()
 
-    def set_acquisition_mode(self, mode: str) -> None:
-        if self.camera is not None and mode in self.camera.AcquisitionMode.Symbolics:
-            self.camera.AcquisitionMode.SetValue(mode)
+    def get_pixel_formats(self) -> tuple[str, ...]:
+        supported = self.camera.PixelFormat.Symbolics
+        return tuple(fmt for fmt in ("Mono8", "Mono12", "Mono12p") if fmt in supported)
 
-    def set_acquisition_frame_rate(self, framerate: float) -> None:
-        if self.camera is not None:
-            if framerate:
-                self.camera.AcquisitionFrameRateEnable.Value = True
-                self.camera.AcquisitionFrameRate.Value = framerate
-            else:
-                self.camera.AcquisitionFrameRateEnable.Value = False
-            # return True
+    def get_pixel_format(self) -> str:
+        return self.camera.PixelFormat.Value
 
-    def set_pixel_format(self, format: str) -> None:
-        if self.camera is not None and format in self.camera.PixelFormat.Symbolics:
-            self.camera.PixelFormat.SetValue(format)
-            # return True
+    def get_image_size(self) -> tuple[int, int]:
+        return self.camera.Width.Value, self.camera.Height.Value
 
-    def set_exposure_auto(self, auto: str) -> None:
-        if self.camera is not None and auto in self.camera.ExposureAuto.Symbolics:
-            self.camera.ExposureAuto.SetValue(auto)
-            # return True
+    def get_gain_range(self) -> tuple[float, float]:
+        return self.camera.Gain.Min, self.camera.Gain.Max
 
-    def set_exposure_mode(self, mode: str) -> None:
-        if self.camera is not None and mode in self.camera.ExposureMode.Symbolics:
-            self.camera.ExposureMode.SetValue(mode)
-            # return True
+    def get_exposure_range(self) -> tuple[float, float]:
+        return self.camera.ExposureTime.Min, self.camera.ExposureTime.Max
 
-    def set_exposure_time(self, us: float) -> None:
-        if self.camera is not None and self.ExposureTimeMin <= us <= self.ExposureTimeMax:
-            self.camera.ExposureTime.SetValue(int(us))
+    def get_exposure_auto(self) -> str:
+        return self.camera.ExposureAuto.Value
+
+    def get_capabilities(self) -> dict:
+        return {
+            "acquisition_modes": tuple(self.camera.AcquisitionMode.Symbolics),
+            "pixel_formats": self.get_pixel_formats(),
+            "exposure_modes": tuple(self.camera.ExposureMode.Symbolics),
+            "auto_exposure": tuple(self.camera.ExposureAuto.Symbolics),
+            "auto_gain": tuple(self.camera.GainAuto.Symbolics),
+            "manual": True,
+            "gain_step": None,
+            "frame_rate": True,
+            "soft_trigger": False,
+            "acquisition_mode": self.camera.AcquisitionMode.Value,
+            "exposure_mode": self.camera.ExposureMode.Value,
+            "gain_auto": self.camera.GainAuto.Value,
+        }
+
+    def _set_enum(self, name: str, value: str) -> bool:
+        if not self.is_open():
+            return False
+        node = getattr(self.camera, name)
+        if value not in node.Symbolics:
+            return False
+        node.SetValue(value)
+        return True
+
+    def set_acquisition_mode(self, mode: str) -> bool:
+        return self._set_enum("AcquisitionMode", mode)
+
+    def set_acquisition_frame_rate(self, framerate: float) -> bool:
+        if not self.is_open() or not isfinite(framerate) or framerate < 0:
+            return False
+        if framerate:
+            rate = self.camera.AcquisitionFrameRate
+            if not rate.Min <= framerate <= rate.Max:
+                return False
+        self.camera.AcquisitionFrameRateEnable.Value = bool(framerate)
+        if framerate:
+            rate.Value = framerate
+        return True
+
+    def get_acquisition_frame_rate(self) -> float | None:
+        if not self.is_open():
+            return None
+        return self.camera.AcquisitionFrameRate.Value if self.camera.AcquisitionFrameRateEnable.Value else 0
+
+    def set_pixel_format(self, format: str) -> bool:
+        return self._set_enum("PixelFormat", format)
+
+    def set_exposure_auto(self, auto: str) -> bool:
+        return self._set_enum("ExposureAuto", auto)
+
+    def set_exposure_mode(self, mode: str) -> bool:
+        return self._set_enum("ExposureMode", mode)
+
+    def set_exposure_time(self, us: float) -> bool:
+        if not self.is_open() or self.get_exposure_auto() != "Off":
+            return False
+        low, high = self.get_exposure_range()
+        if not low <= us <= high:
+            return False
+        self.camera.ExposureTime.SetValue(us)
+        return True
 
     def get_exposure_time(self) -> float | None:
-        if self.camera is not None:
-            return self.camera.ExposureTime.GetValue()
+        return self.camera.ExposureTime.Value if self.is_open() else None
 
-    def set_gain_auto(self, auto: str) -> None:
-        if self.camera is not None and auto in self.camera.GainAuto.Symbolics:
-            self.camera.GainAuto.SetValue(auto)
-            # return True
+    def set_gain_auto(self, auto: str) -> bool:
+        return self._set_enum("GainAuto", auto)
 
-    def set_gain(self, gain: float) -> None:
-        if self.camera is not None and self.GainMin <= gain <= self.GainMax:
-            self.camera.Gain.SetValue(gain)
+    def set_gain(self, gain: float) -> bool:
+        if not self.is_open() or self.camera.GainAuto.Value != "Off":
+            return False
+        low, high = self.get_gain_range()
+        if not low <= gain <= high:
+            return False
+        self.camera.Gain.SetValue(gain)
+        return True
 
     def get_gain(self) -> float | None:
-        if self.camera is not None:
-            return self.camera.Gain.GetValue()
+        return self.camera.Gain.Value if self.is_open() else None
 
-    def set_trigger_selector(self, trigger: str) -> None:
-        if self.camera is not None and trigger in self.camera.TriggerSelector.Symbolics:
-            self.camera.TriggerSelector.SetValue(trigger)
-            # return True
+    def set_trigger_selector(self, trigger: str) -> bool:
+        return self._set_enum("TriggerSelector", trigger)
 
     def start(self) -> None:
         if self.camera is not None and self.camera.IsOpen() and not self.camera.IsGrabbing():
@@ -147,7 +203,6 @@ class CameraDriver:
     def stop(self) -> None:
         if self.camera is not None and self.camera.IsGrabbing():
             self.camera.StopGrabbing()
-        self._frame = None
 
     def update_frame(self) -> NDArray[np.uint8 | np.uint16] | None:
         if self.camera is None or not self.camera.IsGrabbing():
@@ -158,60 +213,6 @@ class CameraDriver:
             return
         try:
             if result.GrabSucceeded():
-                self._frame = result.Array
-                return self._frame
+                return result.Array.copy()
         finally:
             result.Release()
-
-
-class CameraDriverForUi(CameraDriver):
-    preview_poll_ms = 30
-
-    def __init__(self, ui: CameraWindow) -> None:
-        super().__init__()
-        self.ui = ui
-        self.ui.exposure_mode_edit.addItems([self.ExposureMode_Timed, self.ExposureMode_TriggerWidth])
-        self.ui.acquisition_frame_rate_edit.setPlaceholderText("Leave blank or enter 0 for no limit")
-        self.ui.acquisition_frame_rate_edit.validator().setRange(1, 200)
-
-    def set_camera_parameters(self) -> None:
-        if self.camera is None or not self.camera.IsOpen():
-            return
-
-        ui = self.ui
-        mode = ui.acquisition_mode_edit.currentText()
-        exposure_auto = ui.auto_exposure_edit.currentText()
-        exposure_mode = ui.exposure_mode_edit.currentText()
-        gain_auto = ui.auto_gain_edit.currentText()
-
-        # Acquisition mode and pixel format are locked while grabbing.
-        self.stop()
-        try:
-            self.set_acquisition_mode(mode)
-            self.set_pixel_format(ui.pixel_format_edit.currentText())
-            if mode == self.AcquisitionMode_Continuous and ui.acquisition_frame_rate_edit.hasAcceptableInput():
-                self.set_acquisition_frame_rate(float(ui.acquisition_frame_rate_edit.text()))
-
-            self.set_exposure_auto(exposure_auto)
-            if exposure_auto == self.ExposureAuto_Off:
-                self.set_exposure_mode(exposure_mode)
-                if exposure_mode == self.ExposureMode_Timed and ui.exposure_time_edit.hasAcceptableInput():
-                    self.set_exposure_time(float(ui.exposure_time_edit.text()))
-
-            self.set_gain_auto(gain_auto)
-            if gain_auto == self.GainAuto_Off and ui.gain_edit.hasAcceptableInput():
-                self.set_gain(float(ui.gain_edit.text()))
-        finally:
-            self.start()
-
-    def get_qimg(self) -> QImage:
-        from PySide6.QtGui import QImage
-
-        image = self._frame
-        if image is None:
-            return QImage()
-        if image.dtype.itemsize == 2:
-            # pypylon unpacks both Mono12 and Mono12p into 16-bit arrays.
-            image = cv2.convertScaleAbs(image, alpha=255 / 4095)
-        height, width = image.shape
-        return QImage(image.data, width, height, image.strides[0], QImage.Format.Format_Grayscale8)

@@ -1,19 +1,15 @@
-"""MindVision camera controls and their adapter to the shared viewer."""
-
-from __future__ import annotations
+"""MindVision acquisition and device settings."""
 
 from ctypes import c_ubyte
-from time import monotonic
-from typing import TYPE_CHECKING
+from time import perf_counter
 
-import mvsdk
 import numpy as np
 from numpy.typing import NDArray
 
-
-if TYPE_CHECKING:
-    from PySide6.QtGui import QImage
-    from ui import CameraWindow
+if __package__:
+    from . import mvsdk
+else:
+    import mvsdk
 
 MODEL_NAME = 'MV-GEF401GM'
 
@@ -45,8 +41,8 @@ class CameraDriver:
         self.camera_cap: mvsdk.tSdkCameraCapbility | None = None
         self._frame_buffer: int | None = None
         self._frame_buffer_size = 0
-        self._frame: NDArray[np.uint8] | None = None
-        self._media_type: int | None = None
+        self.model_name: str | None = None
+        self._pixel_format: str | None = None
         self._streaming = False
         self._frame_rate_supported = False
         self._use_soft_trigger = False
@@ -104,9 +100,57 @@ class CameraDriver:
         for device in self.get_devices():
             if model_name is None or device.GetProductName() == model_name:
                 handle = mvsdk.CameraInit(device, -1, -1)
-                self._use_soft_trigger = device.GetProductName() == MODEL_NAME
+                self.model_name = device.GetProductName()
+                self._use_soft_trigger = self.model_name == MODEL_NAME
                 return handle
         return None
+
+    def is_open(self) -> bool:
+        return self.camera is not None
+
+    def is_streaming(self) -> bool:
+        return self._streaming
+
+    def get_pixel_format(self) -> str | None:
+        return self._pixel_format
+
+    def get_image_size(self) -> tuple[int, int]:
+        size = mvsdk.CameraGetImageResolution(self.camera)
+        self._check_status(mvsdk.GetLastError())
+        return size.iWidth, size.iHeight
+
+    def get_gain_range(self) -> tuple[int, int]:
+        limits = self.camera_cap.sExposeDesc
+        return limits.uiAnalogGainMin, limits.uiAnalogGainMax
+
+    def get_exposure_range(self) -> tuple[float, float]:
+        low, high, _ = mvsdk.CameraGetExposureTimeRange(self.camera)
+        self._check_status(mvsdk.GetLastError())
+        return low, high
+
+    def get_exposure_auto(self) -> str:
+        if not self.camera_cap.sIspCapacity.bAutoExposure:
+            return self.ExposureAuto_Off
+        enabled = mvsdk.CameraGetAeState(self.camera)
+        self._check_status(mvsdk.GetLastError())
+        return self.ExposureAuto_Continuous if enabled else self.ExposureAuto_Off
+
+    def get_capabilities(self) -> dict:
+        isp = self.camera_cap.sIspCapacity
+        return {
+            "acquisition_modes": (self.AcquisitionMode_Continuous,),
+            "pixel_formats": self.get_pixel_formats(),
+            "exposure_modes": (self.ExposureMode_Timed,),
+            "auto_exposure": self._EXPOSURE_AUTO_MODES if isp.bAutoExposure else ("Off",),
+            "auto_gain": (),
+            "manual": bool(isp.bManualExposure),
+            "gain_step": self.camera_cap.sExposeDesc.fAnalogGainStep,
+            "frame_rate": self._frame_rate_supported,
+            "soft_trigger": self._use_soft_trigger,
+            "acquisition_mode": self.AcquisitionMode_Continuous,
+            "exposure_mode": self.ExposureMode_Timed,
+            "gain_auto": None,
+        }
 
     def set_acquisition_mode(self, mode: str) -> bool:
         """Set mode to "Continuous" to acquire frames without a trigger.
@@ -194,6 +238,7 @@ class CameraDriver:
         if self.camera is None or pixel_format not in self.get_pixel_formats():
             return False
         self._check_status(mvsdk.CameraSetIspOutFormat(self.camera, self._OUTPUT_FORMATS[pixel_format]))
+        self._pixel_format = pixel_format
         return True
 
     def set_exposure_auto(self, auto: str) -> bool:
@@ -232,9 +277,7 @@ class CameraDriver:
             return False
         if not capacity.bAutoExposure:
             return True
-        active = mvsdk.CameraGetAeState(self.camera)
-        self._check_status(mvsdk.GetLastError())
-        return not active
+        return self.get_exposure_auto() == self.ExposureAuto_Off
 
     def set_exposure_time(self, us: float) -> bool:
         """Set the manual exposure duration in microseconds.
@@ -245,8 +288,7 @@ class CameraDriver:
         """
         if self.camera is None or not self._is_manual_exposure_active():
             return False
-        minimum, maximum, _ = mvsdk.CameraGetExposureTimeRange(self.camera)
-        self._check_status(mvsdk.GetLastError())
+        minimum, maximum = self.get_exposure_range()
         if not (0 < us and minimum <= us <= maximum):
             return False
         self._check_status(mvsdk.CameraSetExposureTime(self.camera, us))
@@ -312,14 +354,14 @@ class CameraDriver:
         Pass an exact product name as model_name or omit it to use the first camera.
         Return None on success. If no device matches, raise RuntimeError.
         """
-        self._open_camera(model_name)
+        self.open(model_name)
         try:
             self.start()
         except Exception:
             self.close_camera()
             raise
 
-    def _open_camera(self, model_name: str | None) -> None:
+    def open(self, model_name: str | None = None) -> None:
         """Prepare the camera and its ISP buffer before acquisition starts."""
         self.close_camera()
         self.camera = self.add_camera(model_name)
@@ -370,8 +412,8 @@ class CameraDriver:
         buffer, self._frame_buffer = self._frame_buffer, None
         self.camera_cap = None
         self._streaming = False
-        self._frame = None
-        self._media_type = None
+        self.model_name = None
+        self._pixel_format = None
         self._frame_buffer_size = 0
         self._frame_rate_supported = False
         try:
@@ -398,7 +440,7 @@ class CameraDriver:
             self._streaming = True
 
     def stop(self) -> None:
-        """Pause acquisition and clear the cached frame if streaming.
+        """Pause acquisition if streaming.
 
         Use this before changing settings, then call start() to resume.
         The camera stays open and the method returns None.
@@ -407,7 +449,6 @@ class CameraDriver:
             # CameraStop is for teardown. Pause still permits parameter writes.
             self._check_status(mvsdk.CameraPause(self.camera))
             self._streaming = False
-            self._frame = None
 
     def update_frame(self) -> NDArray[np.uint8] | None:
         """Poll the stream for one frame with a 1 ms timeout.
@@ -418,9 +459,12 @@ class CameraDriver:
         if self.camera is None or not self._frame_buffer or not self._streaming:
             return None
         if self._target_fps:
-            now = monotonic()
+            now = perf_counter()
             if now >= self._next_trigger:
-                self._check_status(mvsdk.CameraSoftTrigger(self.camera))
+                status = mvsdk.CameraSoftTrigger(self.camera)
+                # A busy camera can still have a completed frame waiting.
+                if status not in (mvsdk.CAMERA_AIA_BUSY, mvsdk.CAMERA_STATUS_BUSY):
+                    self._check_status(status)
                 period = 1.0 / self._target_fps
                 # Keep the cadence across small timer delays, skipping missed periods.
                 self._next_trigger += period
@@ -449,207 +493,4 @@ class CameraDriver:
             raise RuntimeError("The SDK returned an invalid image size.")
         buffer = (c_ubyte * size).from_address(self._frame_buffer)
         shape = (height, width) if channels == 1 else (height, width, channels)
-        self._frame = np.frombuffer(buffer, dtype=np.uint8).reshape(shape).copy()
-        self._media_type = header.uiMediaType
-        return self._frame
-
-
-class CameraDriverForAutoFocus(CameraDriver):
-    """Acquire monochrome focus images without a Qt application."""
-
-    def start_camera(self, model_name: str | None = None) -> None:
-        self.initialize_camera(model_name)
-
-    def initialize_camera(
-        self, model_name: str | None = None, *, exposure_us: float | None = None
-    ) -> None:
-        """Start in manual Mono8 mode. Omit exposure_us to keep the current duration."""
-        self._open_camera(model_name)
-        try:
-            if not self.set_focus_parameters(exposure_us):
-                raise ValueError("Autofocus requires manual Mono8 capture and a valid exposure.")
-            self.start()
-        except Exception:
-            self.close_camera()
-            raise
-
-    def set_focus_parameters(self, exposure_us: float | None = None) -> bool:
-        """Apply manual exposure on a monochrome camera, in microseconds."""
-        if self.camera_cap is None or self.PixelFormat_Mono8 not in self.get_pixel_formats():
-            return False
-        if not self.camera_cap.sIspCapacity.bManualExposure:
-            return False
-        if not self.set_exposure_auto(self.ExposureAuto_Off):
-            return False
-        return exposure_us is None or self.set_exposure_time(exposure_us)
-
-    def get_image(self) -> NDArray[np.uint8] | None:
-        """Poll for a 2D Mono8 image. Return None if no frame is ready."""
-        frame = self.update_frame()
-        if frame is not None and frame.ndim != 2:
-            raise RuntimeError("Autofocus requires a monochrome image.")
-        return frame
-
-
-class CameraDriverForUi(CameraDriver):
-    @property
-    def preview_poll_ms(self) -> int:
-        return 5 if self._target_fps else 30
-
-    def __init__(self, ui: CameraWindow | None = None) -> None:
-        from PySide6.QtCore import QLocale
-        from PySide6.QtGui import QDoubleValidator, QIntValidator
-
-        super().__init__()
-        self.ui = ui
-
-        if ui is not None:
-            ui.acquisition_mode_edit.clear()
-            ui.acquisition_mode_edit.addItem(self.AcquisitionMode_Continuous)
-            ui.acquisition_mode_edit.setEnabled(False)
-            ui.exposure_mode_edit.clear()
-            ui.exposure_mode_edit.addItem(self.ExposureMode_Timed)
-            ui.exposure_mode_edit.setEnabled(False)
-            ui.auto_exposure_edit.clear()
-            ui.auto_exposure_edit.addItems(self._EXPOSURE_AUTO_MODES)
-            ui.auto_exposure_edit.currentTextChanged.connect(self._update_manual_controls)
-            ui.auto_gain_edit.clear()
-            ui.auto_gain_edit.addItems(["On", "Off"])
-            ui.auto_gain_edit.setEnabled(False)
-            ui.acquisition_frame_rate_edit.setValidator(
-                QIntValidator(0, self._MAX_FRAME_RATE, ui.acquisition_frame_rate_edit)
-            )
-            ui.acquisition_frame_rate_edit.setPlaceholderText("Enter 0 for maximum")
-            validator = QDoubleValidator(ui.exposure_time_edit)
-            validator.setLocale(QLocale.c())
-            validator.setNotation(QDoubleValidator.Notation.StandardNotation)
-            validator.setBottom(0)
-            ui.exposure_time_edit.setValidator(validator)
-            self._update_ui_capabilities()
-
-    def _update_manual_controls(self) -> None:
-        manual = bool(self.camera_cap and self.camera_cap.sIspCapacity.bManualExposure)
-        enabled = manual and self.ui.auto_exposure_edit.currentText() == self.ExposureAuto_Off
-        self.ui.gain_edit.setEnabled(enabled)
-        self.ui.exposure_time_edit.setEnabled(enabled)
-
-    def _show_gain(self) -> None:
-        limits = self.camera_cap.sExposeDesc
-        gain = self.get_gain()
-        self.ui.gain_edit.setPlaceholderText(str(gain))
-        self.ui.gain_edit.clear()
-        self.ui.gain_label.setText(
-            f"Gain ({limits.uiAnalogGainMin}–{limits.uiAnalogGainMax} steps, "
-            f"last read {gain} = {gain * limits.fAnalogGainStep:g}×):"
-        )
-
-    def start_camera(self, model_name: str | None = None) -> None:
-        try:
-            super().start_camera(model_name)
-            self._update_ui_capabilities()
-        except Exception:
-            self.close_camera()
-            raise
-
-    def close_camera(self) -> None:
-        try:
-            super().close_camera()
-        finally:
-            self._update_ui_capabilities()
-
-    def get_qimg(self) -> QImage:
-        from PySide6.QtGui import QImage
-
-        frame = self._frame
-        if frame is None or self._media_type is None:
-            return QImage()
-        formats = {
-            mvsdk.CAMERA_MEDIA_TYPE_MONO8: QImage.Format.Format_Grayscale8,
-            mvsdk.CAMERA_MEDIA_TYPE_BGR8: QImage.Format.Format_BGR888,
-            mvsdk.CAMERA_MEDIA_TYPE_RGB8: QImage.Format.Format_RGB888,
-        }
-        height, width = frame.shape[:2]
-        return QImage(frame.data, width, height, frame.strides[0], formats[self._media_type]).copy()
-
-    def _update_ui_capabilities(self) -> None:
-        if self.ui is None:
-            return
-        ui = self.ui
-        formats = self.get_pixel_formats()
-        ui.pixel_format_edit.clear()
-        ui.pixel_format_edit.addItems(formats)
-        ui.pixel_format_edit.setEnabled(bool(formats))
-        ui.acquisition_frame_rate_edit.setEnabled(self._frame_rate_supported)
-        ui.acquisition_frame_rate_edit.clear()
-        ui.acquisition_frame_rate_label.setText(
-            "Target FPS (software trigger, 0 = free run):" if self._use_soft_trigger
-            else "Acquisition Frame Rate (fps):"
-        )
-        ui.gain_edit.clear()
-        ui.gain_label.setText("Gain:")
-        capacity = self.camera_cap.sIspCapacity if self.camera_cap is not None else None
-        auto = capacity is not None and bool(capacity.bAutoExposure)
-        ui.auto_exposure_edit.setEnabled(auto)
-        if not auto:
-            ui.auto_exposure_edit.setCurrentText(self.ExposureAuto_Off)
-            ui.auto_gain_edit.setCurrentText("Off")
-        if self.camera_cap is not None:
-            gain_limits = self.camera_cap.sExposeDesc
-            ui.gain_edit.validator().setRange(gain_limits.uiAnalogGainMin, gain_limits.uiAnalogGainMax)
-            if capacity.bManualExposure:
-                self._show_gain()
-            if auto:
-                state = mvsdk.CameraGetAeState(self.camera)
-                self._check_status(mvsdk.GetLastError())
-                ui.auto_exposure_edit.setCurrentText(
-                    self.ExposureAuto_Continuous if state else self.ExposureAuto_Off
-                )
-                ui.auto_gain_edit.setCurrentText(
-                    "On" if state else "Off"
-                )
-        self._update_manual_controls()
-
-    def set_camera_parameters(self) -> None:
-        """Apply the viewer's current settings to the open camera.
-
-        Call after editing the controls. This pauses and resumes an active stream,
-        does nothing without a camera or viewer, and returns None.
-        """
-        if self.camera is None or self.ui is None:
-            return
-        ui = self.ui
-        was_streaming = self._streaming
-        self.stop()
-        try:
-            self.set_acquisition_mode(ui.acquisition_mode_edit.currentText())
-            self.set_pixel_format(ui.pixel_format_edit.currentText())
-            fps = ui.acquisition_frame_rate_edit
-            if fps.isEnabled() and fps.hasAcceptableInput():
-                value, ok = fps.validator().locale().toInt(fps.text())
-                if ok:
-                    accepted = self.set_acquisition_frame_rate(value)
-                    fps.setToolTip("" if accepted else "Frame rate rejected by camera")
-
-            exposure_auto = ui.auto_exposure_edit.currentText()
-            self.set_exposure_auto(exposure_auto)
-            if exposure_auto == self.ExposureAuto_Off:
-                if self.set_exposure_mode(ui.exposure_mode_edit.currentText()):
-                    exposure = ui.exposure_time_edit
-                    if exposure.isEnabled() and exposure.hasAcceptableInput():
-                        value, ok = exposure.validator().locale().toDouble(exposure.text())
-                        if ok:
-                            self.set_exposure_time(value)
-                gain = ui.gain_edit
-                if gain.isEnabled() and gain.hasAcceptableInput():
-                    value, ok = gain.validator().locale().toInt(gain.text())
-                    if ok:
-                        accepted = self.set_gain(value)
-                        self._show_gain()
-                        if not accepted:
-                            raise ValueError("Gain did not match the requested value")
-                ui.auto_gain_edit.setCurrentText("Off")
-            else:
-                ui.auto_gain_edit.setCurrentText("On")
-        finally:
-            if was_streaming:
-                self.start()
+        return np.frombuffer(buffer, dtype=np.uint8).reshape(shape).copy()
