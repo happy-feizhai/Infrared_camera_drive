@@ -9,8 +9,8 @@ from PySide6.QtCore import QLocale, QTimer, Qt
 from PySide6.QtGui import QCloseEvent, QDoubleValidator, QPixmap, QIntValidator
 
 DRIVER_MODULES = {
-    "MindVision": "infrared_camera_drive_mindvision",
-    "Basler": "infrared_camera_drive_basler",
+    "MindVision": "camera_mindvision",
+    "Basler": "camera_basler",
 }
 
 
@@ -122,7 +122,7 @@ class CameraWindow(QWidget):
 class MainWindow(CameraWindow):
     def __init__(self, camera_type: str, driver_module: ModuleType) -> None:
         super().__init__(camera_type)
-        self.driver = driver_module.CameraDriver(self)
+        self.driver = driver_module.CameraDriverForUi(self)
         self.set_parameters_button.clicked.connect(self.set_camera_parameters)
         self.open_button.clicked.connect(self.start_camera)
         self.close_button.clicked.connect(self.close_camera)
