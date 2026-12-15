@@ -1,27 +1,29 @@
-import sys
-from PySide6 import QtCore
+
+# from PySide6 import QtCore
 from PySide6.QtWidgets import *
 from PySide6.QtGui import QImage, QPixmap, QIntValidator
-from PySide6.QtCore import QTimer, Qt
+# from PySide6.QtCore import QTimer, Qt
 from pypylon import pylon
 import cv2
+import numpy as np
+from numpy.typing import NDArray
 
-import os
-import sys
+# import os
+# import sys
 
 from ui import CameraWindow
 
 # 确定平台插件的路径
-if hasattr(sys, '_MEIPASS'):
-    # 如果是 PyInstaller 打包后的应用，这部分通常不需要改变
-    plugin_path = os.path.join(sys._MEIPASS, 'PySide6', 'plugins', 'platforms')
-else:
-    # 2. 在普通 Python 环境中，路径结构有所不同
-    # 通常 PySide6 的插件位于其包目录下的 'plugins/platforms'
-    plugin_path = os.path.join(os.path.dirname(QtCore.__file__), "plugins", "platforms")
+# if hasattr(sys, '_MEIPASS'):
+#     # 如果是 PyInstaller 打包后的应用，这部分通常不需要改变
+#     plugin_path = os.path.join(sys._MEIPASS, 'PySide6', 'plugins', 'platforms')
+# else:
+#     # 2. 在普通 Python 环境中，路径结构有所不同
+#     # 通常 PySide6 的插件位于其包目录下的 'plugins/platforms'
+#     plugin_path = os.path.join(os.path.dirname(QtCore.__file__), "plugins", "platforms")
 
 # 设置环境变量
-os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = plugin_path
+# os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = plugin_path
 
 MODEL_NAME = "acA2040-90umNIR"
 
@@ -55,71 +57,9 @@ class CameraDriver(object):
     GainMin = 0
     GainMax = 23
 
-    def __init__(self, ui: CameraWindow = None):
-        if isinstance(ui, QWidget):
-            self.ui = ui
-
-
-
-
-        # super().__init__()
-        # self.setWindowTitle("Basler Infrared Camera Viewer")
-        #
-        # self.exposure_mode_label = QLabel("Exposure Mode:", self)
-        # self.exposure_mode_edit = QComboBox(self)
-        self.ui.exposure_mode_edit.addItems(["Timed", "TriggerWidth"])
-        #
-        # self.exposure_time_label = QLabel("Exposure Time (us):", self)
-        # self.exposure_time_edit = QLineEdit(self)
-        # self.exposure_time_edit.setValidator(QIntValidator(30, 10000000))
-        #
-        # self.auto_exposure_label = QLabel("Auto Exposure", self)
-        # self.auto_exposure_edit = QComboBox(self)
-        # self.auto_exposure_edit.addItems(["Off", "Once", "Continuous"])
-        #
-        # self.auto_gain_label = QLabel("Auto Gain:", self)
-        # self.auto_gain_edit = QComboBox(self)
-        # self.auto_gain_edit.addItems(["Off", "Once", "Continuous"])
-        #
-        # self.gain_label = QLabel("Gain:", self)
-        # self.gain_edit = QLineEdit(self)
-        # self.gain_edit.setValidator(QIntValidator(0, 23))
-        #
-        # self.set_parameters_button = QPushButton("Set Parameters", self)
-        # self.set_parameters_button.clicked.connect(self.set_camera_parameters)
-        #
-        # self.open_button = QPushButton("Open Camera", self)
-        # self.open_button.clicked.connect(self.start_camera)
-        #
-        # self.close_button = QPushButton("Close Camera", self)
-        # self.close_button.clicked.connect(self.close_camera)
-        #
-        # self.image_label = QLabel(self)
-        # self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        # self.image_label.setAlignment(Qt.AlignCenter)
-
-        self.ui.acquisition_frame_rate_edit.setPlaceholderText("Leave blank or enter 0 for no limit")
-        self.ui.acquisition_frame_rate_edit.validator().setRange(1, 200)
-
-        # self.layout = QVBoxLayout()
-        # self.layout.addWidget(self.exposure_mode_label)
-        # self.layout.addWidget(self.exposure_mode_edit)
-        # self.layout.addWidget(self.exposure_time_label)
-        # self.layout.addWidget(self.exposure_time_edit)
-        # self.layout.addWidget(self.auto_exposure_label)
-        # self.layout.addWidget(self.auto_exposure_edit)
-        # self.layout.addWidget(self.auto_gain_label)
-        # self.layout.addWidget(self.auto_gain_edit)
-        # self.layout.addWidget(self.gain_label)
-        # self.layout.addWidget(self.gain_edit)
-        # self.layout.addWidget(self.set_parameters_button)
-        # self.layout.addWidget(self.open_button)
-        # self.layout.addWidget(self.close_button)
-        # self.layout.addWidget(self.image_label)
-        # self.setLayout(self.layout)
-
+    def __init__(self):
         self.camera = None
-        # self.timer = QTimer(self)
+        self.raw_image = None
 
     def get_devices(self) -> tuple[pylon.DeviceInfo, ...]:
         return pylon.TlFactory.GetInstance().EnumerateDevices()
@@ -128,10 +68,10 @@ class CameraDriver(object):
         devices = self.get_devices()
         return [device.GetModelName() for device in devices]
 
-    def is_connected(self):
+    def is_connected(self) -> bool:
         return MODEL_NAME in self.get_model_names()
 
-    def add_camera(self, model_name: str):
+    def add_camera(self, model_name: str) -> pylon.InstantCamera:
         tlf = pylon.TlFactory.GetInstance()
         devices = self.get_devices()
         models = self.get_model_names()
@@ -180,7 +120,7 @@ class CameraDriver(object):
             self.camera.GainAuto.SetValue(auto)
             # return True
 
-    def set_gain(self, gain: str):
+    def set_gain(self, gain: float):
         if self.camera is not None and self.GainMin <= gain <= self.GainMax:
             self.camera.Gain.SetValue(gain)
 
@@ -198,6 +138,34 @@ class CameraDriver(object):
 
     def stop(self):
         self.camera.StopGrabbing()
+
+    def update_frame(self) -> NDArray[np.uint8 | np.uint16] | None:
+        if self.camera is None or not self.camera.IsGrabbing():
+            return
+        # Poll without blocking the UI at low frame rates or while waiting for a trigger.
+        result = self.camera.RetrieveResult(0, pylon.TimeoutHandling_Return)
+        if not result:
+            return
+        try:
+            if result.GrabSucceeded():
+                self._frame = result.Array
+                return self._frame
+        finally:
+            result.Release()
+
+
+
+class CameraDriverForUi(CameraDriver):
+    def __init__(self, ui: CameraWindow = None):
+        if isinstance(ui, QWidget):
+            self.ui = ui
+
+        super().__init__()
+
+        self.ui.exposure_mode_edit.addItems(["Timed", "TriggerWidth"])
+
+        self.ui.acquisition_frame_rate_edit.setPlaceholderText("Leave blank or enter 0 for no limit")
+        self.ui.acquisition_frame_rate_edit.validator().setRange(1, 200)
 
     def start_camera(self):
         if self.camera is not None:
@@ -249,22 +217,8 @@ class CameraDriver(object):
         finally:
             self.start()
 
-    def update_frame(self):
-        if self.camera is None or not self.camera.IsGrabbing():
-            return
-        # Poll without blocking the UI at low frame rates or while waiting for a trigger.
-        result = self.camera.RetrieveResult(0, pylon.TimeoutHandling_Return)
-        if not result:
-            return
-        try:
-            if result.GrabSucceeded():
-                self.raw_img = result.Array
-                return self.raw_img
-        finally:
-            result.Release()
-
     def get_qimg(self) -> QImage:
-        image = self.raw_img
+        image = self._frame
         if image.dtype.itemsize == 2:
             # pypylon unpacks both Mono12 and Mono12p into 16-bit arrays.
             image = cv2.convertScaleAbs(image, alpha=255 / 4095)
