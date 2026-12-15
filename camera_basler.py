@@ -1,34 +1,21 @@
+from __future__ import annotations
 
-# from PySide6 import QtCore
-from PySide6.QtWidgets import *
-from PySide6.QtGui import QImage, QPixmap, QIntValidator
-# from PySide6.QtCore import QTimer, Qt
-from pypylon import pylon
+from typing import TYPE_CHECKING
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+from pypylon import pylon
 
-# import os
-# import sys
-
-from ui import CameraWindow
-
-# 确定平台插件的路径
-# if hasattr(sys, '_MEIPASS'):
-#     # 如果是 PyInstaller 打包后的应用，这部分通常不需要改变
-#     plugin_path = os.path.join(sys._MEIPASS, 'PySide6', 'plugins', 'platforms')
-# else:
-#     # 2. 在普通 Python 环境中，路径结构有所不同
-#     # 通常 PySide6 的插件位于其包目录下的 'plugins/platforms'
-#     plugin_path = os.path.join(os.path.dirname(QtCore.__file__), "plugins", "platforms")
-
-# 设置环境变量
-# os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = plugin_path
+if TYPE_CHECKING:
+    from PySide6.QtGui import QImage
+    from ui import CameraWindow
 
 MODEL_NAME = "acA2040-90umNIR"
 
-# class CameraViewer(QWidget):
-class CameraDriver(object):
+
+class CameraDriver:
+
 
     ExposureMode_Timed = "Timed"
     ExposureMode_TriggerWidth = "TriggerWidth"
@@ -57,9 +44,9 @@ class CameraDriver(object):
     GainMin = 0
     GainMax = 23
 
-    def __init__(self):
-        self.camera = None
-        self.raw_image = None
+    def __init__(self) -> None:
+        self.camera: pylon.InstantCamera | None = None
+        self._frame: NDArray[np.uint8 | np.uint16] | None = None
 
     def get_devices(self) -> tuple[pylon.DeviceInfo, ...]:
         return pylon.TlFactory.GetInstance().EnumerateDevices()
@@ -73,17 +60,37 @@ class CameraDriver(object):
 
     def add_camera(self, model_name: str) -> pylon.InstantCamera:
         tlf = pylon.TlFactory.GetInstance()
-        devices = self.get_devices()
-        models = self.get_model_names()
-        device = devices[models.index(model_name)]
-        camera = pylon.InstantCamera(tlf.CreateDevice(device))
-        return camera
+        for device in self.get_devices():
+            if device.GetModelName() == model_name:
+                return pylon.InstantCamera(tlf.CreateDevice(device))
+        raise RuntimeError(f"No Basler camera found ({model_name})")
 
-    def set_acquisition_mode(self, mode: str):
+    def start_camera(self, model_name: str = MODEL_NAME) -> None:
+        self.close_camera()
+        self.camera = self.add_camera(model_name)
+        try:
+            self.camera.Open()
+            self.start()
+        except Exception:
+            self.close_camera()
+            raise
+
+    def close_camera(self) -> None:
+        camera = self.camera
+        if camera is None:
+            return
+        try:
+            self.stop()
+        finally:
+            self.camera = None
+            self._frame = None
+            camera.Close()
+
+    def set_acquisition_mode(self, mode: str) -> None:
         if self.camera is not None and mode in self.camera.AcquisitionMode.Symbolics:
             self.camera.AcquisitionMode.SetValue(mode)
 
-    def set_acquisition_frame_rate(self, framerate: float):
+    def set_acquisition_frame_rate(self, framerate: float) -> None:
         if self.camera is not None:
             if framerate:
                 self.camera.AcquisitionFrameRateEnable.Value = True
@@ -92,22 +99,22 @@ class CameraDriver(object):
                 self.camera.AcquisitionFrameRateEnable.Value = False
             # return True
 
-    def set_pixel_format(self, format: str):
+    def set_pixel_format(self, format: str) -> None:
         if self.camera is not None and format in self.camera.PixelFormat.Symbolics:
             self.camera.PixelFormat.SetValue(format)
             # return True
 
-    def set_exposure_auto(self, auto: str):
+    def set_exposure_auto(self, auto: str) -> None:
         if self.camera is not None and auto in self.camera.ExposureAuto.Symbolics:
             self.camera.ExposureAuto.SetValue(auto)
             # return True
 
-    def set_exposure_mode(self, mode: str):
+    def set_exposure_mode(self, mode: str) -> None:
         if self.camera is not None and mode in self.camera.ExposureMode.Symbolics:
             self.camera.ExposureMode.SetValue(mode)
             # return True
 
-    def set_exposure_time(self, us: float):
+    def set_exposure_time(self, us: float) -> None:
         if self.camera is not None and self.ExposureTimeMin <= us <= self.ExposureTimeMax:
             self.camera.ExposureTime.SetValue(int(us))
 
@@ -115,12 +122,12 @@ class CameraDriver(object):
         if self.camera is not None:
             return self.camera.ExposureTime.GetValue()
 
-    def set_gain_auto(self, auto: str):
+    def set_gain_auto(self, auto: str) -> None:
         if self.camera is not None and auto in self.camera.GainAuto.Symbolics:
             self.camera.GainAuto.SetValue(auto)
             # return True
 
-    def set_gain(self, gain: float):
+    def set_gain(self, gain: float) -> None:
         if self.camera is not None and self.GainMin <= gain <= self.GainMax:
             self.camera.Gain.SetValue(gain)
 
@@ -128,16 +135,19 @@ class CameraDriver(object):
         if self.camera is not None:
             return self.camera.Gain.GetValue()
 
-    def set_trigger_selector(self, trigger: str):
+    def set_trigger_selector(self, trigger: str) -> None:
         if self.camera is not None and trigger in self.camera.TriggerSelector.Symbolics:
             self.camera.TriggerSelector.SetValue(trigger)
             # return True
 
-    def start(self):
-        self.camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
+    def start(self) -> None:
+        if self.camera is not None and self.camera.IsOpen() and not self.camera.IsGrabbing():
+            self.camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
 
-    def stop(self):
-        self.camera.StopGrabbing()
+    def stop(self) -> None:
+        if self.camera is not None and self.camera.IsGrabbing():
+            self.camera.StopGrabbing()
+        self._frame = None
 
     def update_frame(self) -> NDArray[np.uint8 | np.uint16] | None:
         if self.camera is None or not self.camera.IsGrabbing():
@@ -154,40 +164,17 @@ class CameraDriver(object):
             result.Release()
 
 
-
 class CameraDriverForUi(CameraDriver):
-    def __init__(self, ui: CameraWindow = None):
-        if isinstance(ui, QWidget):
-            self.ui = ui
+    preview_poll_ms = 30
 
+    def __init__(self, ui: CameraWindow) -> None:
         super().__init__()
-
-        self.ui.exposure_mode_edit.addItems(["Timed", "TriggerWidth"])
-
+        self.ui = ui
+        self.ui.exposure_mode_edit.addItems([self.ExposureMode_Timed, self.ExposureMode_TriggerWidth])
         self.ui.acquisition_frame_rate_edit.setPlaceholderText("Leave blank or enter 0 for no limit")
         self.ui.acquisition_frame_rate_edit.validator().setRange(1, 200)
 
-    def start_camera(self):
-        if self.camera is not None:
-            self.camera.StopGrabbing()
-            self.camera.Close()
-
-        if self.is_connected():
-            self.camera = self.add_camera(MODEL_NAME)
-
-        self.camera.Open()
-        self.camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
-
-        # self.timer.timeout.connect(self.update_frame)
-        # self.timer.start(30)
-
-    def close_camera(self):
-        if self.camera is not None:
-            # self.timer.stop()
-            self.camera.StopGrabbing()
-            self.camera.Close()
-
-    def set_camera_parameters(self):
+    def set_camera_parameters(self) -> None:
         if self.camera is None or not self.camera.IsOpen():
             return
 
@@ -218,17 +205,13 @@ class CameraDriverForUi(CameraDriver):
             self.start()
 
     def get_qimg(self) -> QImage:
+        from PySide6.QtGui import QImage
+
         image = self._frame
+        if image is None:
+            return QImage()
         if image.dtype.itemsize == 2:
             # pypylon unpacks both Mono12 and Mono12p into 16-bit arrays.
             image = cv2.convertScaleAbs(image, alpha=255 / 4095)
         height, width = image.shape
         return QImage(image.data, width, height, image.strides[0], QImage.Format.Format_Grayscale8)
-
-
-if __name__ == "__main__":
-    pass
-    # app = QApplication(sys.argv)
-    # viewer = CameraViewer()
-    # viewer.show()
-    # sys.exit(app.exec())

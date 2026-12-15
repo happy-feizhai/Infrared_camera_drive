@@ -138,13 +138,16 @@ class MainWindow(CameraWindow):
         except Exception as exc:
             self.image_label.setText(f"Open camera failed: {exc}")
             return
-        self.timer.start(30)
+        self.timer.start(self.driver.preview_poll_ms)
 
     def set_camera_parameters(self) -> None:
         try:
             self.driver.set_camera_parameters()
         except Exception as exc:
             self.image_label.setText(f"Set parameters failed: {exc}")
+        finally:
+            if self.timer.isActive():
+                self.timer.setInterval(self.driver.preview_poll_ms)
 
     def update_frame(self) -> None:
         try:
